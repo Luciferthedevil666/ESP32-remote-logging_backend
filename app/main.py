@@ -131,21 +131,46 @@ async def ingest(request: Request, db: Database = Depends(get_db)):
                     raise HTTPException(401, "Invalid device credentials")
                 if not device["is_active"]:
                     raise HTTPException(403, "Device inactive")
-                rows = [{"event_id": str(item.event_id), "device_id": batch.device_id,
-                         "timestamp": item.timestamp.isoformat(), "level": item.level,
-                         "tag": item.tag, "task_name": item.task_name, "device_mode": batch.device_mode,
-                         "message": item.message, "metadata": item.metadata} for item in batch.logs]
+                rows = [{
+                    "event_id": str(item.event_id),
+                    "device_id": batch.device_id,
+                    "uptime_ms": item.uptime_ms,
+                    "timestamp": item.timestamp.isoformat() if item.timestamp is not None else None,
+                    "level": item.level,
+                    "tag": item.tag,
+                    "task_name": item.task_name,
+                    "message": item.message,
+                    "metadata": item.metadata,
+                } for item in batch.logs]
                 inserted = await (await conn.execute("""
-                    insert into public.logs (event_id,device_id,timestamp,level,tag,task_name,device_mode,message,metadata)
-                    select event_id,device_id, "timestamp",level,tag,task_name,device_mode,message,metadata
-                    from jsonb_to_recordset(%s::jsonb) as x(event_id uuid, device_id varchar, "timestamp" timestamptz,
-                        level varchar, tag varchar, task_name varchar, device_mode varchar, message text, metadata jsonb)
-                    on conflict (event_id) do nothing returning id
+                    insert into public.logs
+                        (event_id, device_id, uptime_ms, timestamp, level, tag, task_name, message, metadata)
+                    select
+                        event_id, device_id, uptime_ms, "timestamp", level, tag, task_name, message, metadata
+                    from jsonb_to_recordset(%s::jsonb) as x(
+                        event_id uuid,
+                        device_id varchar,
+                        uptime_ms bigint,
+                        "timestamp" timestamptz,
+                        level varchar,
+                        tag varchar,
+                        task_name varchar,
+                        message text,
+                        metadata jsonb
+                    )
+                    on conflict (event_id) do nothing
+                    returning id
                 """, (Jsonb(rows),))).fetchall()
                 await conn.execute("update public.devices set last_seen=now(), firmware_version=coalesce(%s,firmware_version), updated_at=now() where device_id=%s",
                                    (batch.firmware_version, batch.device_id))
-        return {"status": "success", "device_id": batch.device_id, "received": len(rows),
-                "inserted": len(inserted), "duplicates": len(rows)-len(inserted), "timestamp": utc_now()}
+        return {
+            "status": "success",
+            "device_id": batch.device_id,
+            "received": len(rows),
+            "inserted": len(inserted),
+            "duplicates": len(rows) - len(inserted),
+            "received_at": utc_now(),
+        }
     except HTTPException:
         raise
     except Exception as exc:
@@ -206,7 +231,7 @@ async def list_logs(page: int = Query(1, ge=1), page_size: int = Query(25, ge=1)
     try:
         async with db.pool.connection() as conn:
             total = (await (await conn.execute("select count(*) total from public.logs" + where, values)).fetchone())["total"]
-            rows = await (await conn.execute("select * from public.logs" + where + " order by timestamp desc, id desc limit %s offset %s",
+            rows = await (await conn.execute("select * from public.logs" + where + " order by timestamp desc nulls last, id desc limit %s offset %s",
                                              [*values, page_size, (page-1)*page_size])).fetchall()
         return {"items": rows, "total": total, "page": page, "page_size": page_size}
     except Exception as exc:
@@ -225,13 +250,13 @@ async def export_logs(device_id: str | None = None, level: str | None = None, ta
     async def generate():
         output = io.StringIO()
         writer = csv.writer(output)
-        columns = ("id", "event_id", "timestamp", "received_at", "device_id", "device_mode", "level", "tag", "task_name", "message", "metadata")
+        columns = ("id", "event_id", "uptime_ms", "timestamp", "received_at", "device_id", "level", "tag", "task_name", "message", "metadata")
         writer.writerow(columns)
         yield output.getvalue()
         try:
             async with db.pool.connection() as conn:
                 async with conn.cursor(name="wms_export") as cursor:
-                    await cursor.execute("select " + ",".join(columns) + " from public.logs" + where + " order by timestamp desc, id desc", values)
+                    await cursor.execute("select " + ",".join(columns) + " from public.logs" + where + " order by timestamp desc nulls last, id desc", values)
                     while rows := await cursor.fetchmany(500):
                         output.seek(0); output.truncate(0)
                         for row in rows:
@@ -257,7 +282,7 @@ async def get_log(log_id: int, db: Database = Depends(get_db), admin: str = Depe
         unavailable(exc)
 
 
-DEVICE_COLUMNS = "id,device_id,device_name,device_mode,firmware_version,hardware_version,is_active,last_seen,created_at,updated_at"
+DEVICE_COLUMNS = "id,device_id,device_name,firmware_version,hardware_version,is_active,last_seen,created_at,updated_at"
 
 
 @app.get("/api/v1/devices")
@@ -290,9 +315,9 @@ async def create_device(data: DeviceCreate, db: Database = Depends(get_db), admi
     try:
         async with db.pool.connection() as conn:
             row = await (await conn.execute(f"""insert into public.devices
-                (device_id,device_name,device_mode,firmware_version,hardware_version,api_key_hash)
-                values (%s,%s,%s,%s,%s,%s) returning {DEVICE_COLUMNS}""",
-                (data.device_id, data.device_name, data.device_mode, data.firmware_version,
+                (device_id, device_name, firmware_version, hardware_version, api_key_hash)
+                values (%s, %s, %s, %s, %s) returning {DEVICE_COLUMNS}""",
+                (data.device_id, data.device_name, data.firmware_version,
                  data.hardware_version, key_hash(raw)))).fetchone()
         await audit(db, admin, "device_registration", data.device_id)
         return {**row, "api_key": raw}
