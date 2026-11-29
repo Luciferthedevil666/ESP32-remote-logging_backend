@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+__pycache__/
+.venv/
+node_modules/
+dist/
+*.tsbuildinfo
+*.pyc
+.pytest_cache/
+.coverage
